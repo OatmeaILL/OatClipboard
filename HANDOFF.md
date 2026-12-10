@@ -1,4 +1,4 @@
-# MaiCopy 项目交接文档
+# OatClipboard 项目交接文档
 
 > 最后更新：2026-12-10
 > 定位：Windows 剪贴板管理器的自研替代品，替代系统 Win+V，解决"复制后内容莫名消失"的问题。
@@ -8,9 +8,9 @@
 ## 1. 项目概览
 
 - 技术栈：WPF / .NET 10（`net10.0-windows`），**零第三方依赖**
-- 产物：`bin\Release\net10.0-windows\MaiCopy.exe` + `MaiCopy.dll`
+- 产物：`bin\Release\net10.0-windows\OatClipboard.exe` + `OatClipboard.dll`
 - 构建：在项目根目录执行 `dotnet build -c Release`
-- 单实例：命名互斥量 `MaiCopy.SingleInstance`；重复启动会给已运行实例发显示事件后退出
+- 单实例：命名互斥量 `OatClipboard.SingleInstance`；重复启动会给已运行实例发显示事件后退出
 - 托盘常驻，关闭面板只是隐藏窗口；退出走托盘菜单
 
 ---
@@ -188,11 +188,11 @@ Windows 11 剪贴板历史：每项上限 4 MB，只支持**文本、HTML、位�
 
 ```powershell
 # 构建（先结束运行中的进程，否则 exe 被锁）
-Stop-Process -Name MaiCopy -Force -ErrorAction SilentlyContinue
+Stop-Process -Name OatClipboard -Force -ErrorAction SilentlyContinue
 dotnet build -c Release
 
 # 启动并查看日志
-Start-Process ".\bin\Release\net10.0-windows\MaiCopy.exe" -ArgumentList "--show"
+Start-Process ".\bin\Release\net10.0-windows\OatClipboard.exe" -ArgumentList "--show"
 Get-Content ".\bin\Release\net10.0-windows\data\log.txt" -Tail 20 -Encoding UTF8
 ```
 
@@ -202,7 +202,7 @@ Get-Content ".\bin\Release\net10.0-windows\data\log.txt" -Tail 20 -Encoding UTF8
 $tmp = 'E:\...\obj\testdata\'
 New-Item -ItemType Directory "$tmp\data" -Force | Out-Null
 [System.AppDomain]::CurrentDomain.SetData('APP_CONTEXT_BASE_DIRECTORY', $tmp)
-# 之后再 LoadFrom MaiCopy.dll
+# 之后再 LoadFrom OatClipboard.dll
 ```
 
 常用手段：反射调用私有方法（`BindingFlags 'Instance,NonPublic'`）、`RenderTargetBitmap` 渲染窗口后按像素检查配色、`GetWindowLong(GWL_EXSTYLE)` 检查 `WS_EX_TOPMOST`。
