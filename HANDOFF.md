@@ -1,8 +1,9 @@
 # OatClipboard 项目交接文档
 
-> 最后更新：2026-12-10
+> 最后更新：2026-12-11
 > 定位：Windows 剪贴板管理器的自研替代品，替代系统 Win+V，解决"复制后内容莫名消失"的问题。
 > 仓库：https://github.com/OatmeaILL/OatClipboard （公开）
+> 版本备份：`v0.2-softrender` tag（软件渲染旧版），完整仓库 bundle 见第 11 节
 
 ---
 
@@ -15,6 +16,7 @@
 - 单实例：命名互斥量 `OatClipboard.SingleInstance`；重复启动会给已运行实例发显示事件后退出
 - 开机启动：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `OatClipboard` 值，只在进程确为 `OatClipboard.exe` 时才写
 - 界面语言：中 / 英双语，默认中文，设置窗口顶部可切换
+- 渲染：主面板为**不透明窗口 + `WindowChrome`**，由 DWM 画圆角/阴影，走硬件加速；**不要再把 `AllowsTransparency` 改回 `True`**，那会让 WPF 强制退回软件渲染，高刷屏上明显卡顿（旧版保留在 `v0.2-softrender`）
 - 托盘常驻，关闭面板只是隐藏窗口；退出走托盘菜单
 
 ---
@@ -46,12 +48,12 @@ UI/
   SettingsWindow.xaml(.cs)    设置；最上面一段是「语言 / Language」
   ScreenPlacement.cs          Win32 物理像素定位、取消置顶
   InputSender.cs              自动粘贴（SendInput）
-  Converters.cs               缩略图/系统图标/相对时间/空串转换器（相对时间走 L10n）
+  Converters.cs               缩略图/系统图标/相对时间/空串转换器；文件图标优先走 256px Shell 大图标，失败退回 16px；相对时间走 L10n
   ThemeManager.cs             浅色/深色/跟随系统
 Tray/
   StartupManager.cs           开机启动（HKCU Run\OatClipboard）
   TrayIconFactory.cs          托盘图标
-design/                       设置窗与主面板的界面示意图（HTML + PNG）
+design/                       设置窗与主面板的界面示意图（HTML + PNG），含硬件加速版 main-hwaccel 与齿轮图标版 main-gear
 ```
 
 ---
@@ -158,9 +160,10 @@ Windows 11 剪贴板历史：每项上限 4 MB，只支持**文本、HTML、位�
 - 已知边界：已打开的文本预览 / 缩略图窗口在切语言后不会即时换，需重新打开；设置窗口自身会立刻刷新
 
 ### 主面板
-- 以鼠标位置为中心显示，淡入 + 轻微上移；贴边退场朝该方向滑出，否则下移淡出
-- 顶栏：搜索默认只露图标，点击展开；右侧为设置、清空、关闭
-- 分类页签：全部 / 文本 / 图片 / 文件 / 置顶 / 回收站，选中指示条平滑移动
+- **窗口形态**：`WindowStyle=None` + `AllowsTransparency=False` + `<shell:WindowChrome>`（CaptionHeight=0、边框 0）。`OnSourceInitialized` 里用 `DwmSetWindowAttribute(DWMWCP_ROUND)` 让 Win11 画圆角，Win10 没有此属性会静默降级为方角；阴影也是系统级的，不再有旧版 12px 透明外圈和自绘 `DropShadowEffect`
+- 以鼠标位置为中心显示，淡入 + 轻微上移；贴边退场朝该方向滑出，否则下移淡出；退场途中被重新唤出会直接复位到可见，不重播入场
+- 顶栏：搜索默认只露图标，点击展开；右侧为**齿轮形**设置、清空、关闭
+- 分类页签：全部 / 文本 / 图片 / 文件 / 置顶 / 回收站，选中指示条用 `RenderTransform` 走合成线程；切页后列表再做 110ms 淡入（`FadeListIn`），内容先换、指示条后动，避免割裂
 - 卡片：文本条目不占图标位；图片/文件显示缩略图；多项条目有堆叠底衬 + 数量角标（99+ 封顶）
 - 悬停提示：文本 20 行、单行 400 字符；文件最多 20 条路径
 - 滚轮平滑滚动：每格 110 px，160 ms 缓出，15 ms 定时器驱动（**不要用 CompositionTarget.Rendering**，会触发渲染重入）
@@ -169,9 +172,15 @@ Windows 11 剪贴板历史：每项上限 4 MB，只支持**文本、HTML、位�
 
 ### 子窗口（文本查看器 / 缩略图预览 / 设置）
 - 打开时**主面板直接收起**，子窗口不设 Owner，并在 Show 后显式 `HWND_NOTOPMOST`
+- 三个子窗口都设 `ShowInTaskbar="False"`，不会在任务栏多出一个图标；从主面板点设置图标进入时走右侧滑入 36px（260ms 缓出）+ 淡入（200ms）
+- **失焦自动退场**：`Deactivated` 时若 `Topmost=True` 则保留（置顶是有意钉住），否则关闭。有三重防重入：
+  1. `_closing` 标记，关闭流程中不再响应第二次 Deactivated
+  2. `_shownAt` 后 200ms 内忽略失活——主面板收起的过渡期会短暂失焦，直接关会"一闪就没"
+  3. 真正的 `Close()` 用 `Dispatcher.BeginInvoke` 推到消息循环末尾，避免在 Show/Activate 过程中同步重入
+- 设置窗额外有 `_suppressAutoHide`：切「接管 Win + V」会弹系统确认框，弹框期间窗口失焦属正常，不能顺手把自己关掉；用户取消后开关状态按实际结果回填
 - 同一条目重复打开只激活已存在的窗口
 - 文本查看器：超过 6 万字符自动关闭换行（避免 TextBox 排版几十秒），Ctrl+滚轮调字号
-- 缩略图预览：默认加载 N 个（设置项），末尾省略号继续加载；双击用系统默认程序打开；缺失文件标红"（已不存在）"
+- 缩略图预览：默认加载 N 个（设置项），末尾省略号继续加载；双击用系统默认程序打开；缺失文件标红"（已不存在）"。**非图片文件**走 `IShellItemImageFactory` 请求 256×256 Shell 大图标（`SIIGBF.IconOnly | BiggerSizeOk`），失败才退回 `SHGetFileInfo` 的 16×16 小图标——旧版直接拉伸 16px 图标所以预览很糊；主面板列表卡片的小图标仍是 16px（只占 28px，兼顾性能）
 
 ### 托盘
 - 打开面板 / 设置… / 清空未置顶的历史… / 退出
@@ -200,6 +209,10 @@ Windows 11 剪贴板历史：每项上限 4 MB，只支持**文本、HTML、位�
 - 富文本的 RTF 只保留 ≤512K 的副本，超大 RTF 粘贴时依赖 HTML，内嵌图片可能丢失
 - 英文界面在数量为 1 时仍显示 `1 items` / `1 files`，单复数没单独处理（中文无此问题）
 - 已打开的文本预览 / 缩略图窗口切语言后不即时换，要重新打开（主面板、设置、托盘即时生效）
+- **高刷屏动画封顶 60fps**：WPF 的 `DoubleAnimation` 走 60Hz 渲染时钟，180Hz 屏用不满。这是架构限制，不是掉帧。硬件加速只解决软件渲染导致的卡顿，不提高这个上限
+- 滚动同样受 WPF 时钟约束；不能用 `CompositionTarget.Rendering` 逐帧推滚动——在渲染回调里改滚动位置会触发渲染重入（见第 7 节）
+- Win10 没有 `DWMWCP_ROUND`，无边框窗口在那边是方角；Win11 才是圆角
+- 主面板不再有自绘大阴影和 12px 透明外圈，改为系统级阴影、贴边显示（换取硬件加速）
 
 ---
 
@@ -245,6 +258,23 @@ New-Item -ItemType Directory "$tmp\data" -Force | Out-Null
 
 教训：**任何触碰存储的测试都必须在隔离目录进行**。
 
+**2026-12-11 子窗口关闭重入事故**：给子窗口加"失焦自动退场"后，窗口在 Show/Activate 过渡期被重复判定失焦，关闭过程中又调了一次 `Close()`，界面线程抛 `InvalidOperationException: 在窗口关闭期间无法…`。防护见第 7 节子窗口部分：`_closing` 标记 + 200ms 显示缓冲 + `Dispatcher.BeginInvoke` 延迟关闭；设置窗另有 `_suppressAutoHide` 覆盖系统确认框弹窗期。
+
+### 版本备份与回退
+
+硬件加速改造前做了双重备份，改动不满意可回退：
+
+- Git tag：`v0.2-softrender`（软件渲染 + 自绘阴影旧版）
+- 完整仓库 bundle（含全部分支和 tag）：`E:\Programming\xioamaipian\OatClipboard-backup-20261211-0006.bundle`
+
+```powershell
+# 查看差异 / 临时比对
+git diff v0.2-softrender..HEAD -- UI/MainWindow.xaml
+
+# 整版回退（注意会丢掉回退点之后的改动，先确认工作区干净）
+git checkout v0.2-softrender -- .
+```
+
 ---
 
 ## 12. 关键常量速查
@@ -261,6 +291,11 @@ New-Item -ItemType Directory "$tmp\data" -Force | Out-Null
 | 滚动步长/时长 | `MainWindow` | 110 px / 160 ms / 15 ms tick |
 | 卡片高度 | `MainWindow.xaml` | 72 px |
 | 默认界面语言 | `AppSettings.Language` | `zh`（可选 `en`） |
+| 子窗口失焦保护 | 三个子窗口 | 显示后 200 ms 内忽略失活；关闭走 `BeginInvoke` |
+| 设置窗滑入 | `SettingsWindow` | 36 px / 260 ms 缓出 + 淡入 200 ms |
+| 切页列表淡入 | `MainWindow.FadeListIn` | 110 ms，从 0.55 到 1 |
+| 预览大图标 | `FileIconConverter` | 256 × 256（失败退回 16 × 16） |
+| DWM 圆角属性 | `MainWindow.OnSourceInitialized` | `DWMWCP_ROUND = 2` |
 
 ---
 
@@ -273,3 +308,5 @@ New-Item -ItemType Directory "$tmp\data" -Force | Out-Null
 5. 搜索改为后台索引，避免逐条全文扫描
 6. 英文单复数：数量为 1 时用单数文案（`1 item` 而不是 `1 items`）
 7. 让已打开的子窗口也响应语言切换（订阅 `L10n.LanguageChanged`）
+8. 高刷动画：把入场/退场改为 `CompositionTarget.Rendering` 手动逐帧驱动（可跟随 180Hz），**滚动不要用它**（渲染重入）；当前 WPF Timeline 动画仍是 60fps 上限
+9. 主面板列表卡片的小图标从 16px 提到 48px（预览窗口已经是 256px）
