@@ -1,0 +1,248 @@
+# MaiCopy 项目交接文档
+
+> 最后更新：2026-12-10
+> 定位：Windows 剪贴板管理器的自研替代品，替代系统 Win+V，解决"复制后内容莫名消失"的问题。
+
+---
+
+## 1. 项目概览
+
+- 技术栈：WPF / .NET 10（`net10.0-windows`），**零第三方依赖**
+- 产物：`bin\Release\net10.0-windows\MaiCopy.exe` + `MaiCopy.dll`
+- 构建：在项目根目录执行 `dotnet build -c Release`
+- 单实例：命名互斥量 `MaiCopy.SingleInstance`；重复启动会给已运行实例发显示事件后退出
+- 托盘常驻，关闭面板只是隐藏窗口；退出走托盘菜单
+
+---
+
+## 2. 目录结构
+
+```
+App.xaml / App.xaml.cs        全局资源、托盘、单实例、Win+V 接管、启动/退出
+Core/
+  AppPaths.cs                 数据目录（程序目录下 data\）与索引路径
+  AppSettings.cs              settings.json（主题、热键、容量、保留天数等）
+  Entry.cs                    ClipboardEntry 模型与派生展示字段
+  HistoryStore.cs             历史唯一数据源：载入/保存/去重/淘汰/回收站/保留天数
+  CaptureService.cs           剪贴板内容入库、图片落盘、缩略图补生成
+  ClipboardCapture.cs         读取剪贴板为 CaptureDraft
+  ClipboardWriter.cs          写回剪贴板（不模拟按键以外的事情）
+  SafeFile.cs                 唯一允许触碰文件的地方（缓存删除、另存、资源管理器定位）
+  ImageBlobs.cs               位图原图 + 缩略图写入
+  FilePreview.cs              图片文件缩略图（最长边 192）
+  MessageWindow.cs            消息窗口：剪贴板监听 + 全局热键
+  ExplorerHotkeys.cs          注册表 DisabledHotkeys 读写 + 重启资源管理器
+  Hotkey.cs                   快捷键预设与显示名
+  Log.cs                      文件日志（2 MB 轮转）
+  StartupManager.cs           开机启动（HKCU Run）
+UI/
+  MainWindow.xaml(.cs)        主面板
+  TextWindow.xaml(.cs)        文本查看器
+  GalleryWindow.xaml(.cs)     缩略图预览
+  SettingsWindow.xaml(.cs)    设置
+  ScreenPlacement.cs          Win32 物理像素定位、取消置顶
+  InputSender.cs              自动粘贴（SendInput）
+  Converters.cs               缩略图/系统图标/相对时间/空串转换器
+  ThemeManager.cs             浅色/深色/跟随系统
+  TrayIconFactory.cs          托盘图标
+Tray/                         开机启动与托盘辅助
+```
+
+---
+
+## 3. 数据存储
+
+全部位于**程序运行目录**，不写系统盘，不依赖 `%APPDATA%`。
+
+| 文件/目录 | 内容 | 说明 |
+|---|---|---|
+| `data\index.json.gz` | 历史索引（gzip 压缩 JSON） | 旧版 `index.json` 载入后自动迁移并删除 |
+| `data\settings.json` | 配置 | 即时保存 |
+| `data\blobs\` | 位图原图 PNG | 仅"从剪贴板复制的图片"，文件名 32 位十六进制 |
+| `data\thumbs\` | 缩略图 PNG | 位图与图片文件条目共用，文件名 32 位十六进制 |
+| `data\log.txt` | 运行日志 | 超过 2 MB 轮转为 `log.txt.1` |
+
+索引写入：序列化 → gzip → 写 `.tmp` → `File.Move` 覆盖 → 删除明文索引。中途崩溃只会留下 `.tmp`，下次启动删除。
+
+**重要保护**：`HistoryStore._loaded` 为 false 时禁止写盘。任何只构造了 `HistoryStore` 但没调用 `Load()` 的进程都无法覆盖正式索引（这是踩过坑后加的）。
+
+---
+
+## 4. 历史生命周期
+
+### 4.1 条目类型
+
+| Kind | 含义 | 是否存内容 |
+|---|---|---|
+| `Text` | 纯文本 | 文本存索引 |
+| `RichText` | 富文本 | 文本 + HTML 存索引；RTF 见下 |
+| `Image` | 剪贴板位图（截图、右键复制图片） | PNG 存 `blobs` |
+| `Images` | 资源管理器复制的图片文件 | 只存路径 |
+| `Files` | 资源管理器复制的文件/文件夹 | 只存路径 |
+
+### 4.2 富文本格式策略（对齐 Windows 11 剪贴板历史）
+
+Windows 11 剪贴板历史：每项上限 4 MB，只支持**文本、HTML、位图**，最多 25 条。本项目只借鉴格式策略，不照搬 25 条上限。
+
+- 始终保存纯文本 + HTML；
+- RTF **≤ 512K 字符时也保留**（Word 粘贴时内嵌图片更可靠）；
+- RTF > 512K 字符时丢弃（HTML 仍保留基本格式）；
+- 载入时对同时有 HTML 的超大 RTF 做一次清理。
+
+### 4.3 去重
+
+- 文本/富文本：`SHA256(UTF-8 文本)`
+- 文件类：`SHA256(大写路径按字典序排序后以 \n 连接)`，与选择顺序无关
+- 位图：`SHA256(PNG 字节)`
+- 命中已有条目时只 `Bump` 到最前；**回收站里的条目被重新复制会自动复活**
+
+### 4.4 容量与时间清理
+
+| 规则 | 默认 | 行为 |
+|---|---|---|
+| `MaxEntries` | 1000 | 超出后最旧的**未置顶**条目移入回收站 |
+| `MaxBlobBytes` | 300 MB | 先清回收站旧图片，再清未置顶最旧图片 |
+| 回收站上限 | 200 条 | 超出后彻底删除最旧条目（含缓存） |
+| `RetentionDays` | 0（关闭） | 超期未置顶条目移入回收站 |
+| `TrashRetentionDays` | 0（关闭） | 回收站超期条目彻底删除 |
+| `ClearOnStartup` | false | 启动时把未置顶条目移入回收站 |
+
+置顶条目**永不自动淘汰**。时间清理在启动时、修改设置时、以及每 30 分钟的定时器中执行。
+
+---
+
+## 5. 捕获流程
+
+`WM_CLIPBOARDUPDATE` → `MessageWindow` → `CaptureService.HandleClipboardUpdate()`（UI 线程）
+
+读取优先级：
+
+1. 排除标记（`CanIncludeInClipboardHistory=0` / `ExcludeClipboardContentFromMonitorProcessing`）→ 跳过
+2. `FileDrop` → 文件/图片文件条目（全部是图片扩展名 → `Images`，否则 `Files`）
+3. 图片（PNG 或 Bitmap）→ `Image`
+4. 文本 / 富文本
+
+特殊情况：**单个位于临时目录的图片文件 + 剪贴板同时有位图**时优先按图片存，避免临时文件被清理后记录失效。
+
+本程序自己写回的剪贴板内容会被识别（`GetClipboardOwner` 的进程 ID 是自己）并忽略。
+
+---
+
+## 6. 写回与粘贴
+
+- 文本：`UnicodeText`；富文本额外写 RTF（若有）和 HTML（若有）
+- 位图：写 `Bitmap` + `PNG` 流
+- 文件：写 `FileDrop`，并设置 `Preferred DropEffect = DROPEFFECT_COPY`（只复制不移动）；源路径不存在的项会被过滤并提示
+- 单击 / Enter / 数字键：写回剪贴板 → 隐藏面板 → 激活原窗口 → 轮询确认前台后发送 Ctrl+V（最多等 500 ms，确认不了就放弃）
+- 右键「复制」只写剪贴板，不自动粘贴
+
+---
+
+## 7. UI 行为
+
+### 主面板
+- 以鼠标位置为中心显示，淡入 + 轻微上移；贴边退场朝该方向滑出，否则下移淡出
+- 顶栏：搜索默认只露图标，点击展开；右侧为设置、清空、关闭
+- 分类页签：全部 / 文本 / 图片 / 文件 / 置顶 / 回收站，选中指示条平滑移动
+- 卡片：文本条目不占图标位；图片/文件显示缩略图；多项条目有堆叠底衬 + 数量角标（99+ 封顶）
+- 悬停提示：文本 20 行、单行 400 字符；文件最多 20 条路径
+- 滚轮平滑滚动：每格 110 px，160 ms 缓出，15 ms 定时器驱动（**不要用 CompositionTarget.Rendering**，会触发渲染重入）
+- 右键菜单：复制 / 复制为纯文本 / 展开文本 / 打开 / 缩略图预览 / 另存为 / 置顶 / 在资源管理器中显示 / 移入回收站
+- 删除 = 进回收站；Ctrl+Z 连续撤销；回收站内单击恢复
+
+### 子窗口（文本查看器 / 缩略图预览 / 设置）
+- 打开时**主面板直接收起**，子窗口不设 Owner，并在 Show 后显式 `HWND_NOTOPMOST`
+- 同一条目重复打开只激活已存在的窗口
+- 文本查看器：超过 6 万字符自动关闭换行（避免 TextBox 排版几十秒），Ctrl+滚轮调字号
+- 缩略图预览：默认加载 N 个（设置项），末尾省略号继续加载；双击用系统默认程序打开；缺失文件标红"（已不存在）"
+
+### 托盘
+- 打开面板 / 设置… / 清空未置顶的历史… / 退出
+- 退出时若接管着 Win+V 会二次确认（退出后 Win+V 无响应）
+
+---
+
+## 8. 安全边界（不得突破）
+
+1. 只删除 `data\blobs`、`data\thumbs` 中**本程序生成**、文件名为 32 位十六进制 + `.png` 的缓存
+2. 绝不删除、移动、重命名用户的任何文件
+3. 文件类条目只存路径，不读取、不复制内容
+4. 另存图片/文件只在用户通过系统对话框选定路径后写入；同名文件自动加 `(1)`，**绝不覆盖**
+5. 清理无主缓存只在本程序缓存目录内进行，文件名不合规直接拒绝
+6. 索引损坏时备份为 `.bad`，不覆盖
+
+---
+
+## 9. 已知限制
+
+- 4M 字符文本打开仍需数秒（TextBox 排版成本），可考虑分块加载
+- 文件类条目只是指针，源文件移动/删除后会标红失效（不是缓存过期）
+- 位图条目没有源文件，缓存删除后无法恢复
+- 搜索每个按键最多扫描 5 万字符 × 条目数
+- 缩略图预览每次打开都会重新解码（未做跨窗口缓存）
+- 富文本的 RTF 只保留 ≤512K 的副本，超大 RTF 粘贴时依赖 HTML，内嵌图片可能丢失
+
+---
+
+## 10. 构建、运行与自测
+
+```powershell
+# 构建（先结束运行中的进程，否则 exe 被锁）
+Stop-Process -Name MaiCopy -Force -ErrorAction SilentlyContinue
+dotnet build -c Release
+
+# 启动并查看日志
+Start-Process ".\bin\Release\net10.0-windows\MaiCopy.exe" -ArgumentList "--show"
+Get-Content ".\bin\Release\net10.0-windows\data\log.txt" -Tail 20 -Encoding UTF8
+```
+
+自测存储逻辑时**必须隔离数据目录**，否则会覆盖真实历史：
+
+```powershell
+$tmp = 'E:\...\obj\testdata\'
+New-Item -ItemType Directory "$tmp\data" -Force | Out-Null
+[System.AppDomain]::CurrentDomain.SetData('APP_CONTEXT_BASE_DIRECTORY', $tmp)
+# 之后再 LoadFrom MaiCopy.dll
+```
+
+常用手段：反射调用私有方法（`BindingFlags 'Instance,NonPublic'`）、`RenderTargetBitmap` 渲染窗口后按像素检查配色、`GetWindowLong(GWL_EXSTYLE)` 检查 `WS_EX_TOPMOST`。
+
+---
+
+## 11. 事故记录与防护
+
+**2026-12-10 误删缓存事故**：测试脚本构造了真实 `HistoryStore` 但未 `Load()`，保存定时器把 3 条测试数据写成正式索引；下次启动时无主缓存清理按该索引删除了 100 个缓存文件，丢失 19 条位图记录、文件条目缩略图被重建。
+
+已加的防护：
+
+1. `_loaded` 门闩：未完成 `Load()` 禁止写盘
+2. 载入时统计并记录被跳过的无效条目数量
+3. 缩略图文件丢失时自动重建（不再只看 `Preview` 是否为空）
+
+教训：**任何触碰存储的测试都必须在隔离目录进行**。
+
+---
+
+## 12. 关键常量速查
+
+| 常量 | 位置 | 值 |
+|---|---|---|
+| 文本上限 | `ClipboardCapture` | 4,000,000 字符 |
+| 富文本每格式上限 | `ClipboardCapture` | 500,000 字符 |
+| 保留 RTF 上限 | `ClipboardCapture` / `HistoryStore` | 512K 字符 |
+| 位图上限 | `ClipboardCapture` | 64 MB |
+| 缩略图最长边 | `ImageBlobs` / `FilePreview` | 192 px |
+| 回收站条数上限 | `HistoryStore` | 200 |
+| 搜索防抖扫描 | `Entry` | 前 20,000 字符摘要 |
+| 滚动步长/时长 | `MainWindow` | 110 px / 160 ms / 15 ms tick |
+| 卡片高度 | `MainWindow.xaml` | 72 px |
+
+---
+
+## 13. 后续可做
+
+1. 为文本查看器做分块加载，彻底解决超大文本打开慢
+2. 富文本改为独立文件存储（索引更小、保留完整格式）
+3. 缩略图预览跨窗口缓存
+4. 设置项增加每批预览数量之外的显示密度选项
+5. 搜索改为后台索引，避免逐条全文扫描
