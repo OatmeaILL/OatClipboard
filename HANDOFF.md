@@ -2,15 +2,19 @@
 
 > 最后更新：2026-12-10
 > 定位：Windows 剪贴板管理器的自研替代品，替代系统 Win+V，解决"复制后内容莫名消失"的问题。
+> 仓库：https://github.com/OatmeaILL/OatClipboard （公开）
 
 ---
 
 ## 1. 项目概览
 
 - 技术栈：WPF / .NET 10（`net10.0-windows`），**零第三方依赖**
+- 命名：程序集与命名空间均为 `OatClipboard`；中文文档里旧名 "MaiCopy" 已全部停用
 - 产物：`bin\Release\net10.0-windows\OatClipboard.exe` + `OatClipboard.dll`
 - 构建：在项目根目录执行 `dotnet build -c Release`
 - 单实例：命名互斥量 `OatClipboard.SingleInstance`；重复启动会给已运行实例发显示事件后退出
+- 开机启动：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `OatClipboard` 值，只在进程确为 `OatClipboard.exe` 时才写
+- 界面语言：中 / 英双语，默认中文，设置窗口顶部可切换
 - 托盘常驻，关闭面板只是隐藏窗口；退出走托盘菜单
 
 ---
@@ -18,15 +22,16 @@
 ## 2. 目录结构
 
 ```
-App.xaml / App.xaml.cs        全局资源、托盘、单实例、Win+V 接管、启动/退出
+App.xaml / App.xaml.cs        全局资源、托盘、单实例、Win+V 接管、启动/退出、语言初始化与切换
 Core/
   AppPaths.cs                 数据目录（程序目录下 data\）与索引路径
-  AppSettings.cs              settings.json（主题、热键、容量、保留天数等）
-  Entry.cs                    ClipboardEntry 模型与派生展示字段
+  AppSettings.cs              settings.json（主题、语言、热键、容量、保留天数）
+  L10n.cs                     中英文文案表（ZhText / EnText）+ 当前语言 + T()/F() + 语言变化事件
+  Entry.cs                    ClipboardEntry 模型与派生展示字段（标题/类型/大小都从 L10n 取）
   HistoryStore.cs             历史唯一数据源：载入/保存/去重/淘汰/回收站/保留天数
   CaptureService.cs           剪贴板内容入库、图片落盘、缩略图补生成
   ClipboardCapture.cs         读取剪贴板为 CaptureDraft
-  ClipboardWriter.cs          写回剪贴板（不模拟按键以外的事情）
+  ClipboardWriter.cs          写回剪贴板，提示文案走 L10n
   SafeFile.cs                 唯一允许触碰文件的地方（缓存删除、另存、资源管理器定位）
   ImageBlobs.cs               位图原图 + 缩略图写入
   FilePreview.cs              图片文件缩略图（最长边 192）
@@ -34,18 +39,19 @@ Core/
   ExplorerHotkeys.cs          注册表 DisabledHotkeys 读写 + 重启资源管理器
   Hotkey.cs                   快捷键预设与显示名
   Log.cs                      文件日志（2 MB 轮转）
-  StartupManager.cs           开机启动（HKCU Run）
 UI/
-  MainWindow.xaml(.cs)        主面板
+  MainWindow.xaml(.cs)        主面板；ApplyLanguage / RefreshLanguage 负责运行时换语言
   TextWindow.xaml(.cs)        文本查看器
   GalleryWindow.xaml(.cs)     缩略图预览
-  SettingsWindow.xaml(.cs)    设置
+  SettingsWindow.xaml(.cs)    设置；最上面一段是「语言 / Language」
   ScreenPlacement.cs          Win32 物理像素定位、取消置顶
   InputSender.cs              自动粘贴（SendInput）
-  Converters.cs               缩略图/系统图标/相对时间/空串转换器
+  Converters.cs               缩略图/系统图标/相对时间/空串转换器（相对时间走 L10n）
   ThemeManager.cs             浅色/深色/跟随系统
+Tray/
+  StartupManager.cs           开机启动（HKCU Run\OatClipboard）
   TrayIconFactory.cs          托盘图标
-Tray/                         开机启动与托盘辅助
+design/                       设置窗与主面板的界面示意图（HTML + PNG）
 ```
 
 ---
@@ -57,7 +63,7 @@ Tray/                         开机启动与托盘辅助
 | 文件/目录 | 内容 | 说明 |
 |---|---|---|
 | `data\index.json.gz` | 历史索引（gzip 压缩 JSON） | 旧版 `index.json` 载入后自动迁移并删除 |
-| `data\settings.json` | 配置 | 即时保存 |
+| `data\settings.json` | 配置（主题、语言、热键、清理规则） | 即时保存，字段见 `AppSettings` |
 | `data\blobs\` | 位图原图 PNG | 仅"从剪贴板复制的图片"，文件名 32 位十六进制 |
 | `data\thumbs\` | 缩略图 PNG | 位图与图片文件条目共用，文件名 32 位十六进制 |
 | `data\log.txt` | 运行日志 | 超过 2 MB 轮转为 `log.txt.1` |
@@ -140,6 +146,17 @@ Windows 11 剪贴板历史：每项上限 4 MB，只支持**文本、HTML、位�
 
 ## 7. UI 行为
 
+### 界面语言（中英双语）
+- 全部界面文案集中在 `Core/L10n.cs`：`ZhText` 和 `EnText` 两个字典，键名完全一致
+- `L10n.T("键")` 取文本，`L10n.F("键", 参数…)` 走 `string.Format` 填占位符（两种语言都用 `{0}` 风格）
+- 当前语言存 `AppSettings.Language`（`zh` / `en`，默认 `zh`）；启动时 `L10n.SetLanguage(...)`
+- 切换链路：设置窗顶部「语言 / Language」→ `App.SetLanguage`（落盘）→ `L10n.SetLanguage` 触发 `LanguageChanged`
+  → `App.OnLanguageChanged` 重建托盘菜单（WinForms 菜单是静态文本，必须重建）→ `MainWindow.RefreshLanguage()`
+- `MainWindow.RefreshLanguage()`：重设所有静态控件文案 → 遍历条目 `InvalidateLocalizedText()` 清掉标题/副标题/悬停缓存 → `_view.Refresh()` → 重画状态栏
+- 卡片里的「置顶 / 更多」提示通过 `PinTooltip` / `MoreTooltip` 依赖属性绑定，DP 变更即刷新
+- **新增文案的规矩**：`ZhText`、`EnText` 各加同一个键，代码里 `L10n.T` / `L10n.F` 引用。缺任意一边，对应语言下会直接把键名显示在界面上（不会报错，所以容易漏，改完务必两边都补）
+- 已知边界：已打开的文本预览 / 缩略图窗口在切语言后不会即时换，需重新打开；设置窗口自身会立刻刷新
+
 ### 主面板
 - 以鼠标位置为中心显示，淡入 + 轻微上移；贴边退场朝该方向滑出，否则下移淡出
 - 顶栏：搜索默认只露图标，点击展开；右侧为设置、清空、关闭
@@ -181,6 +198,8 @@ Windows 11 剪贴板历史：每项上限 4 MB，只支持**文本、HTML、位�
 - 搜索每个按键最多扫描 5 万字符 × 条目数
 - 缩略图预览每次打开都会重新解码（未做跨窗口缓存）
 - 富文本的 RTF 只保留 ≤512K 的副本，超大 RTF 粘贴时依赖 HTML，内嵌图片可能丢失
+- 英文界面在数量为 1 时仍显示 `1 items` / `1 files`，单复数没单独处理（中文无此问题）
+- 已打开的文本预览 / 缩略图窗口切语言后不即时换，要重新打开（主面板、设置、托盘即时生效）
 
 ---
 
@@ -191,10 +210,15 @@ Windows 11 剪贴板历史：每项上限 4 MB，只支持**文本、HTML、位�
 Stop-Process -Name OatClipboard -Force -ErrorAction SilentlyContinue
 dotnet build -c Release
 
+# 给没有 .NET 10 Desktop Runtime 的电脑做自包含发布（ARM 设备把 win-x64 换成 win-arm64）
+dotnet publish -c Release -r win-x64 --self-contained
+
 # 启动并查看日志
 Start-Process ".\bin\Release\net10.0-windows\OatClipboard.exe" -ArgumentList "--show"
 Get-Content ".\bin\Release\net10.0-windows\data\log.txt" -Tail 20 -Encoding UTF8
 ```
+
+程序必须放在**有写权限**的目录（历史存在 exe 旁的 `data\`），放 `C:\Program Files` 会写不进去；程序启动时会检测并弹提示。
 
 自测存储逻辑时**必须隔离数据目录**，否则会覆盖真实历史：
 
@@ -236,6 +260,7 @@ New-Item -ItemType Directory "$tmp\data" -Force | Out-Null
 | 搜索防抖扫描 | `Entry` | 前 20,000 字符摘要 |
 | 滚动步长/时长 | `MainWindow` | 110 px / 160 ms / 15 ms tick |
 | 卡片高度 | `MainWindow.xaml` | 72 px |
+| 默认界面语言 | `AppSettings.Language` | `zh`（可选 `en`） |
 
 ---
 
@@ -246,3 +271,5 @@ New-Item -ItemType Directory "$tmp\data" -Force | Out-Null
 3. 缩略图预览跨窗口缓存
 4. 设置项增加每批预览数量之外的显示密度选项
 5. 搜索改为后台索引，避免逐条全文扫描
+6. 英文单复数：数量为 1 时用单数文案（`1 item` 而不是 `1 items`）
+7. 让已打开的子窗口也响应语言切换（订阅 `L10n.LanguageChanged`）
