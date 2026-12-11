@@ -223,8 +223,13 @@ Windows 11 剪贴板历史：每项上限 4 MB，只支持**文本、HTML、位�
 Stop-Process -Name OatClipboard -Force -ErrorAction SilentlyContinue
 dotnet build -c Release
 
-# 给没有 .NET 10 Desktop Runtime 的电脑做自包含发布（ARM 设备把 win-x64 换成 win-arm64）
-dotnet publish -c Release -r win-x64 --self-contained
+# 给没有 .NET 10 Desktop Runtime 的电脑做自包含单文件（67MB，ARM 设备把 win-x64 换成 win-arm64）
+dotnet publish -c Release -r win-x64 --self-contained `
+  -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true `
+  -p:IncludeNativeLibrariesForSelfExtract=true
+
+# 框架依赖发布：只有 152KB，程序本体，目标机需装 .NET 10 Desktop Runtime
+dotnet publish -c Release -r win-x64 --self-contained false
 
 # 启动并查看日志
 Start-Process ".\bin\Release\net10.0-windows\OatClipboard.exe" -ArgumentList "--show"
